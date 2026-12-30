@@ -1,0 +1,130 @@
+/// The whole flow against a scripted yt-dlp: no network, no real clock, no real files.
+namespace vein.fetch
+
+/// What the pretend site does.
+@derive(Copy, Eq)
+priv enum Site { Fine, Refuses, NoCaps, Private }
+
+/// Answers like yt-dlp and writes the files it would. Each call is logged so tests can count requests.
+priv layer Fake(site: Site): vein.engine.Engine needs { std.sys.Fs } {
+    fn run(args: Vec<str>) -> vein.engine.Reply {
+        let log = std.sys.Fs.read_text("/log") ?? ""
+        std.sys.Fs.write("/log", std.bytes.of_str("$log${std.text.join(args, " ")}\n")) catch { _ => {} }
+        if site == Site.Refuses {
+            // yt-dlp can still exit 0 here.
+            return vein.engine.Reply { ok: true, out: "", err: "WARNING: [youtube] HTTP Error 429: Too Many Requests\n" }
+        }
+        if site == Site.Private { return vein.engine.Reply { ok: false, out: "", err: "WARNING: x\nERROR: [youtube] Private video\n" } }
+        if args.contains("--flat-playlist") {
+            return vein.engine.Reply { ok: true, err: "", out: "{\"id\": \"Y3inxV2nkFY\", \"title\": \"Blood\", \"channel\": \"W\", \"duration\": 572.0, \"view_count\": 21334}\n{\"id\": \"UCnotavideo_a_channel_id\", \"title\": null}\nnoise\n" }
+        }
+        let info = "/v/work/Y3inxV2nkFY.info.json"
+        if args.contains("--write-info-json") {
+            let caps = if site == Site.NoCaps { "{}" } else { "{\"de\":[],\"en-orig\":[],\"en\":[]}" }
+            let body = "{\"id\":\"Y3inxV2nkFY\",\"title\":\"Blood\",\"channel\":\"W\",\"upload_date\":\"20261230\",\"duration\":572,\"language\":\"en-US\",\"description\":\"d\",\"subtitles\":{\"live_chat\":[]},\"automatic_captions\":$caps}"
+            std.sys.Fs.write(info, std.bytes.of_str(body)) catch { _ => {} }
+        }
+        if args.contains("--load-info-json") {
+            std.sys.Fs.write("/v/work/Y3inxV2nkFY.en-orig.json3", std.bytes.of_str("{\"events\":[{\"tStartMs\":0,\"segs\":[{\"utf8\":\"hello\"}]}]}")) catch { _ => {} }
+        }
+        if args.contains("after_move:filepath") { return vein.engine.Reply { ok: true, out: "C:\\d\\a.m4a\r\n", err: "" } }
+        vein.engine.Reply { ok: true, out: "", err: "" }
+    }
+}
+
+priv fn setup() needs { std.sys.Env, std.sys.Env.TestControl, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Env.Test.set("VEIN_HOME", "/v")
+    vein.store.prepare()?
+}
+
+priv fn requests() -> u64 needs { std.sys.Fs } { (std.sys.Fs.read_text("/log") ?? "").lines().filter({ l => !l.is_empty() }).len() }
+
+const URL: str = "https://youtu.be/Y3inxV2nkFY?si=x"
+
+test "a transcript is fetched once, then read from disk" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test, Fake(Site.Fine) } {
+        setup()?
+        let t = read(URL, "")?
+        assert t.title == "Blood"
+        assert t.published == "2026-12-30"
+        assert t.language == "en-orig"
+        assert t.captions == "automatic"
+        assert t.text == "[00:00] hello"
+        assert requests() == 2
+        assert read(URL, "")? == t
+        assert requests() == 2
+        assert vein.store.empty("work")? == 0
+        assert vein.store.drop_transcript("Y3inxV2nkFY")?
+        assert !vein.store.drop_transcript("Y3inxV2nkFY")?
+    }
+}
+
+test "after a block nothing more is sent" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test, Fake(Site.Refuses) } {
+        setup()?
+        assert (try read(URL, "")) is .Err(.Blocked(_))
+        assert requests() == 1
+        assert (try read(URL, "")) is .Err(.Blocked(_))
+        assert (try search("blood", 5, true)) is .Err(.Blocked(_))
+        assert requests() == 1
+        assert vein.store.load_gate().strikes == 1
+    }
+}
+
+test "a block queues the videos that were not read" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test, Fake(Site.Refuses) } {
+        setup()?
+        let (out, code) = vein.read_all([URL, "grpGfYVAJWQ", "not a video"], "")?
+        assert code == 75
+        assert out.results.len() == 1
+        assert out.queued.len() == 2
+        assert vein.store.load_queue().len() == 2
+        assert requests() == 1
+    }
+}
+
+test "a private video is an error, not a block" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test, Fake(Site.Private) } {
+        setup()?
+        assert (try read(URL, "")) == .Err(Fault.Failed { detail: "ERROR: [youtube] Private video" })
+        assert vein.store.load_gate().blocked_until_ms == 0
+    }
+}
+
+test "a video with no captions says so and leaves no files" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test, Fake(Site.NoCaps) } {
+        setup()?
+        assert (try read(URL, "")) is .Err(.NoCaptions { .. })
+        assert vein.store.empty("work")? == 0
+    }
+}
+
+test "a repeated search is answered from disk" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test, Fake(Site.Fine) } {
+        setup()?
+        let a = search(" blood   lang ", 5, false)?
+        assert a.len() == 1
+        assert a[0].seconds == 572
+        assert a[0].views == 21334
+        assert search("blood lang", 5, false)? == a
+        assert requests() == 1
+        let _ = search("blood lang", 5, true)?
+        assert requests() == 2
+        assert (try search("  ", 5, false)) is .Err(.BadInput(_))
+        assert (try search("x", 51, false)) is .Err(.BadInput(_))
+    }
+}
+
+test "save builds safe arguments and reports the path" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test, Fake(Site.Fine) } {
+        setup()?
+        let a = save_args("https://youtu.be/Y3inxV2nkFY", .Video, "4k", "1:10-2:45", "downloads", false)?
+        assert a.contains("res:2160,ext:mp4:m4a")
+        assert a.contains("*1:10-2:45")
+        assert a.contains("--no-playlist")
+        assert save(a)? == ["C:\\d\\a.m4a"]
+    }
+    assert (try save_args("--exec=calc", .Audio, "", "", "d", false)).is_err()
+    assert (try save_args("https://x.y", .Video, "big", "", "d", false)).is_err()
+    assert (try save_args("https://x.y", .Audio, "", "inf;rm", "d", false)).is_err()
+}

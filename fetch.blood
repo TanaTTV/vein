@@ -1,0 +1,295 @@
+/// Searching, reading and saving, with pacing around every request.
+namespace vein.fetch
+
+/// Why a request gave no answer. `code` is stable for scripts; `message` is for people.
+@derive(Eq, Show)
+pub enum Fault {
+    /// The site is turning requests away. Nothing more is sent until `until_ms`.
+    Blocked { until_ms: i64 }
+    NotAVideo { input: str }
+    NoCaptions { id: str, available: str }
+    NoEngine { program: str }
+    /// yt-dlp failed for another reason, such as a private or removed video.
+    Failed { detail: str }
+    BadInput { detail: str }
+    Disk { path: str }
+}
+
+pub fn Fault.code(f: Fault) -> str {
+    match f {
+        .Blocked(_) => "blocked",
+        .NotAVideo(_) => "not_a_video",
+        .NoCaptions { .. } => "no_captions",
+        .NoEngine(_) => "no_engine",
+        .Failed(_) => "failed",
+        .BadInput(_) => "bad_input",
+        .Disk(_) => "disk",
+    }
+}
+
+pub fn when(ms: i64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: ms * 1_000_000 }) }
+
+pub fn Fault.message(f: Fault) -> str {
+    match f {
+        .Blocked(until_ms) => "The site is refusing requests. vein will not contact it again until ${when(until_ms)}.",
+        .NotAVideo(input) => "Not a YouTube video link or ID: $input",
+        .NoCaptions { id, available } => if available.is_empty() { "No captions for $id." } else { "No captions for $id in that language. Available: $available" },
+        .NoEngine(program) => "Could not start $program. Install yt-dlp, or set VEIN_YTDLP to its path.",
+        .Failed(detail) => detail.clone(),
+        .BadInput(detail) => detail.clone(),
+        .Disk(path) => "Could not read or write $path",
+    }
+}
+
+/// Exit status for scripts: 75 means "try again later".
+pub fn Fault.exit(f: Fault) -> u8 {
+    match f {
+        .Blocked(_) => 75,
+        .NotAVideo(_) | .BadInput(_) => 2,
+        _ => 1,
+    }
+}
+
+pub fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+priv fn disk(e: std.sys.IoError) -> Fault { Fault.Disk { path: e.path.clone() } }
+
+/// The last `ERROR:` line, or the last line of any kind.
+priv fn last_error(err: str) -> str {
+    let best = ""
+    for l in err.lines() {
+        let t = l.trim()
+        if t.starts_with("ERROR:") || (!t.is_empty() && !best.starts_with("ERROR:")) { best = t }
+    }
+    if best.is_empty() { "yt-dlp stopped without saying why." } else { best }
+}
+
+/// Refuses while a block lasts; otherwise pauses until the next request is due.
+priv fn enter() -> vein.gate.Gate needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let g = vein.store.load_gate()
+    if vein.gate.blocked(g, now_ms()) is .Some(until_ms) { fail Fault.Blocked { until_ms } }
+    let pause = vein.gate.wait_ms(g, now_ms())
+    if pause > 0 { std.sys.Clock.sleep(std.time.millis(pause)) }
+    g
+}
+
+/// One paced request. Every run that reaches a site goes through here.
+priv fn ask(args: Vec<str>) -> vein.engine.Reply needs { vein.engine.Engine, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let g = enter()?
+    let r = vein.engine.Engine.run(args) catch {
+        vein.engine.NoEngine { program } => fail Fault.NoEngine { program: program.clone() },
+    }
+    let now = now_ms()
+    let block = vein.gate.is_block(r.err)
+    let next = if block { vein.gate.refused(g, now) } else if r.ok { vein.gate.passed(now) } else { vein.gate.touched(g, now) }
+    vein.store.save_gate(next) catch { e => fail disk(e) }
+    if block { fail Fault.Blocked { until_ms: next.blocked_until_ms } }
+    r
+}
+
+priv fn str_at(c: std.json.Cursor, key: str) -> str {
+    try {
+        match c.get_field(key)? {
+            .Some(v) => if v.kind()? is .Str { v.as_str()? } else { "" },
+            .None => "",
+        }
+    } catch { std.json.Bad { .. } => "" }
+}
+
+/// A count that may be missing, null or fractional.
+priv fn num_at(c: std.json.Cursor, key: str) -> u64 {
+    try {
+        match c.get_field(key)? {
+            .Some(v) => if v.kind()? is .Number { let f = v.as_f64()?; if f > 0.0 { f.to_u64() } else { 0 } } else { 0 },
+            .None => 0,
+        }
+    } catch { std.json.Bad { .. } => 0 }
+}
+
+priv fn keys_at(c: std.json.Cursor, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    try {
+        if c.get_field(key)? is .Some(o0) {
+            let o = o0
+            if o.kind()? is .Object {
+                while o.next_field()? is .Some(f) {
+                    let name = vein.text.utf8(f.key_raw)
+                    if name != "live_chat" { out.push(name) }
+                }
+            }
+        }
+    } catch { std.json.Bad { .. } => { out.clear() } }
+    out
+}
+
+/// Reads one JSON object per line, as yt-dlp prints them, skipping entries with no ID.
+pub fn parse_hits(text: str) -> Vec<vein.store.Hit> {
+    let out: Vec<vein.store.Hit> = []
+    for l in text.lines() {
+        let bytes = std.bytes.of_str(l)
+        let c = std.json.Cursor.new(bytes)
+        let id = str_at(c, "id")
+        if vein.text.is_video_id(id) {
+            out.push(vein.store.Hit {
+                url: vein.text.watch_url(id),
+                title: str_at(c, "title"),
+                channel: str_at(c, "channel"),
+                seconds: num_at(c, "duration"),
+                views: num_at(c, "view_count"),
+                id,
+            })
+        }
+    }
+    out
+}
+
+priv fn hits_for(source: str, limit: u64, fresh: bool) -> Vec<vein.store.Hit> needs { vein.engine.Engine, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let key = "$limit $source"
+    if !fresh {
+        if vein.store.load_search(key, now_ms()) is .Some(saved) { return saved }
+    }
+    let r = ask(["--flat-playlist", "--playlist-end", "$limit", "--print", "%(.{id,title,channel,duration,view_count})j", "--", source.clone()])?
+    let hits = parse_hits(r.out)
+    if !r.ok && hits.is_empty() { fail Fault.Failed { detail: last_error(r.err) } }
+    vein.store.save_search(key, now_ms(), hits) catch { e => fail disk(e) }
+    hits
+}
+
+priv fn check_limit(limit: u64) fails { Fault } {
+    if limit < 1 || limit > 50 { fail Fault.BadInput { detail: "Ask for between 1 and 50 results." } }
+}
+
+/// Searches YouTube. The same search within a day is answered from disk.
+pub fn search(query: str, limit: u64, fresh: bool) -> Vec<vein.store.Hit> needs { vein.engine.Engine, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    check_limit(limit)?
+    let q = vein.text.squeeze(query)
+    if q.is_empty() { fail Fault.BadInput { detail: "Say what to search for." } }
+    hits_for("ytsearch$limit:$q", limit, fresh)?
+}
+
+/// Lists a channel's or playlist's videos, newest or first ones first.
+pub fn listing(url: str, limit: u64, fresh: bool) -> Vec<vein.store.Hit> needs { vein.engine.Engine, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    check_limit(limit)?
+    let u = url.trim()
+    if !u.starts_with("https://www.youtube.com/") && !u.starts_with("https://youtube.com/") {
+        fail Fault.BadInput { detail: "Give a https://www.youtube.com channel or playlist link." }
+    }
+    hits_for(u, limit, fresh)?
+}
+
+priv fn pretty_date(d: str) -> str {
+    if d.len() == 8 { "${d[0..4]}-${d[4..6]}-${d[6..8]}" } else { d.clone() }
+}
+
+/// A track name safe to hand to yt-dlp, which reads it as a pattern.
+priv fn plain_code(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_') { return false }
+    }
+    true
+}
+
+priv fn base_of(lang: str) -> str {
+    let at = lang.find("-") catch { NotFound { .. } => return lang.clone() }
+    lang[0..at]
+}
+
+/// Fetches one transcript: one request for the details, one for a single caption track.
+/// `lang` empty means the language spoken in the video, or English when that is unknown.
+priv fn pull(id: str, lang: str) -> vein.store.Transcript needs { vein.engine.Engine, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let stem = std.path.join(vein.store.dir("work"), id)
+    let r = ask(["--no-playlist", "--skip-download", "--ignore-no-formats-error", "--write-info-json", "--extractor-retries", "0", "-o", "$stem.%(ext)s", "--", vein.text.watch_url(id)])?
+    let info_path = "$stem.info.json"
+    let raw = std.sys.Fs.read(info_path) catch { std.sys.IoError { .. } => fail Fault.Failed { detail: last_error(r.err) } }
+    let info = std.json.Cursor.new(raw)
+    let spoken = base_of(str_at(info, "language"))
+    let want = if !lang.is_empty() { lang.clone() } else if !spoken.is_empty() { spoken.clone() } else { "en" }
+    if !plain_code(want) { fail Fault.BadInput { detail: "Not a language code: $want" } }
+    let manual = keys_at(info, "subtitles")
+    let auto = keys_at(info, "automatic_captions")
+    let kind = "manual"
+    let track = vein.text.pick_track(manual, want)
+    if track is .None {
+        kind = "automatic"
+        track = vein.text.pick_track(auto, want)
+    }
+    let .Some(code) = track else { fail Fault.NoCaptions { id: id.clone(), available: std.text.join(manual, ", ") } }
+    if !plain_code(code) { fail Fault.NoCaptions { id: id.clone(), available: "" } }
+    let write_flag = if kind == "manual" { "--write-subs" } else { "--write-auto-subs" }
+    let got = ask(["--load-info-json", info_path, "--skip-download", "--ignore-no-formats-error", write_flag, "--sub-langs", code.clone(), "--sub-format", "json3", "-o", "$stem.%(ext)s"])?
+    let caps = std.sys.Fs.read("$stem.$code.json3") catch { std.sys.IoError { .. } => fail Fault.Failed { detail: last_error(got.err) } }
+    let lines = vein.text.parse_json3(caps) catch { std.json.Bad { .. } => fail Fault.Failed { detail: "YouTube sent captions vein could not read." } }
+    if lines.is_empty() { fail Fault.NoCaptions { id: id.clone(), available: "" } }
+    vein.store.Transcript {
+        id: id.clone(),
+        url: vein.text.watch_url(id),
+        title: str_at(info, "title"),
+        channel: str_at(info, "channel"),
+        published: pretty_date(str_at(info, "upload_date")),
+        seconds: num_at(info, "duration"),
+        language: code,
+        captions: kind,
+        description: str_at(info, "description"),
+        text: vein.text.paragraphs(lines, 30_000),
+    }
+}
+
+/// One video's transcript, from disk when vein already has it.
+/// Working files are removed whether or not the fetch succeeds.
+pub fn read(input: str, lang: str) -> vein.store.Transcript needs { vein.engine.Engine, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let id = vein.text.video_id(input) catch { vein.text.NotAVideo { input: i } => fail Fault.NotAVideo { input: i.clone() } }
+    if vein.store.load_transcript(id) is .Some(t) {
+        if lang.is_empty() || base_of(t.language) == base_of(lang) { return t }
+    }
+    let got = try pull(id, lang)
+    let _ = vein.store.empty("work") catch { e => fail disk(e) }
+    let t = got?
+    vein.store.save_transcript(t) catch { e => fail disk(e) }
+    t
+}
+
+@derive(Copy, Eq, Show, cli.Value)
+pub enum Kind { Audio, Mp3, Video }
+
+/// yt-dlp's arguments for saving a file.
+pub fn save_args(url: str, kind: Kind, quality: str, clip: str, dir: str, playlist: bool) -> Vec<str> fails { Fault } {
+    let u = url.trim()
+    if !u.starts_with("https://") && !u.starts_with("http://") { fail Fault.BadInput { detail: "Give a full link that starts with https://" } }
+    let a: Vec<str> = [if playlist { "--yes-playlist" } else { "--no-playlist" }]
+    match kind {
+        .Audio => { a.push("-f"); a.push("ba[ext=m4a]/ba/b") },
+        .Mp3 => { for x in ["-f", "ba/b", "-x", "--audio-format", "mp3", "--audio-quality", "0"] { a.push(x.clone()) } },
+        .Video => {
+            let height = if quality == "best" { "" } else if quality == "4k" { "2160" } else if quality.ends_with("p") { quality[0..quality.len() - 1].clone() } else { quality.clone() }
+            if !height.is_empty() {
+                let _ = std.num.parse_u64(height) catch { _ => fail Fault.BadInput { detail: "Quality looks like 1080p, 4k or best." } }
+                a.push("-S")
+                a.push("res:$height,ext:mp4:m4a")
+            }
+            a.push("--merge-output-format")
+            a.push("mp4")
+        },
+    }
+    if !clip.is_empty() {
+        for i in 0..clip.len() {
+            let b = clip.byte(i)
+            if !((b >= '0' && b <= '9') || b == ':' || b == '-' || b == '.') { fail Fault.BadInput { detail: "A clip looks like 1:10-2:45." } }
+        }
+        if !clip.contains("-") { fail Fault.BadInput { detail: "A clip looks like 1:10-2:45." } }
+        a.push("--download-sections")
+        a.push("*$clip")
+    }
+    for x in ["--windows-filenames", "--no-simulate", "--print", "after_move:filepath", "-P", dir.clone(), "-o", "%(title).150B [%(id)s].%(ext)s", "--", u] { a.push(x.clone()) }
+    a
+}
+
+/// Saves media and answers the paths of the files.
+pub fn save(args: Vec<str>) -> Vec<str> needs { vein.engine.Engine, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let r = ask(args)?
+    let files: Vec<str> = []
+    for l in r.out.lines() { if !l.trim().is_empty() { files.push(l.trim()) } }
+    if !r.ok || files.is_empty() { fail Fault.Failed { detail: last_error(r.err) } }
+    files
+}

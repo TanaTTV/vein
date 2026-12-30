@@ -1,0 +1,154 @@
+/// Links, timestamps and caption text. Pure code: nothing here touches the network or the disk.
+namespace vein.text
+
+/// A link or ID that vein could not read as one YouTube video.
+@derive(Eq, Show)
+pub struct NotAVideo { input: str }
+
+priv fn is_id_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+}
+
+/// Whether `s` has the shape of a YouTube video ID: 11 letters, digits, `-` or `_`.
+pub fn is_video_id(s: str) -> bool {
+    if s.len() != 11 { return false }
+    for i in 0..s.len() {
+        if !is_id_byte(s.byte(i)) { return false }
+    }
+    true
+}
+
+/// The part of `s` after the first `mark`, or `.None` when `mark` is absent.
+pub fn after(s: str, mark: str) -> Option<str> {
+    let at = s.find(mark) catch { NotFound { .. } => return .None }
+    .Some(s[at + mark.len()..s.len()].clone())
+}
+
+priv fn id_prefix(s: str) -> Option<str> {
+    let end: u64 = 0
+    while end < s.len() && is_id_byte(s.byte(end)) { end += 1 }
+    let head = s[0..end].clone()
+    if is_video_id(head) { .Some(head) } else { .None }
+}
+
+/// The host of an http(s) link in lower case, without `www.`, `m.` or `music.`.
+priv fn host_of(url: str) -> Option<str> {
+    let low = std.text.ascii_lower_str(url)
+    let rest = if low.starts_with("https://") { low[8..low.len()] }
+        else if low.starts_with("http://") { low[7..low.len()] }
+        else { return .None }
+    let end: u64 = 0
+    while end < rest.len() && rest.byte(end) != '/' && rest.byte(end) != '?' && rest.byte(end) != '#' { end += 1 }
+    let host = rest[0..end].clone()
+    for p in ["www.", "m.", "music."] {
+        if host.starts_with(p) { return .Some(host[p.len()..host.len()].clone()) }
+    }
+    .Some(host)
+}
+
+/// Reads a video ID from a bare ID or any usual YouTube link: watch, youtu.be, shorts, live, embed.
+/// The host is checked, so a look-alike domain is refused.
+pub fn video_id(input: str) -> str fails { NotAVideo } {
+    let s = input.trim()
+    if is_video_id(s) { return s }
+    let host = host_of(s) ?? ""
+    let found: Option<str> = .None
+    if host == "youtu.be" {
+        if after(s, "://") is .Some(rest) {
+            if after(rest, "/") is .Some(tail) { found = id_prefix(tail) }
+        }
+    } else if host == "youtube.com" || host == "youtube-nocookie.com" {
+        for mark in ["?v=", "&v=", "/shorts/", "/live/", "/embed/"] {
+            if found is .None {
+                if after(s, mark) is .Some(tail) { found = id_prefix(tail) }
+            }
+        }
+    }
+    match found {
+        .Some(id) => id,
+        .None => fail NotAVideo { input: s },
+    }
+}
+
+/// The plain watch link for a video ID, with no tracking parameters.
+pub fn watch_url(id: str) -> str { "https://www.youtube.com/watch?v=$id" }
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// Seconds as `MM:SS`, or `H:MM:SS` from an hour up.
+pub fn stamp(secs: u64) -> str {
+    let h = secs / 3600
+    let m = secs % 3600 / 60
+    let s = secs % 60
+    if h > 0 { "$h:${two(m)}:${two(s)}" } else { "${two(m)}:${two(s)}" }
+}
+
+/// One caption line and when it starts, in milliseconds.
+@derive(Eq, Show, std.Json)
+pub struct Line { at_ms: u64, text: str }
+
+/// `s` with every run of whitespace made one space, and none at either end.
+pub fn squeeze(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let gap = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == ' ' || b == '\n' || b == '\r' || b == '\t' {
+            gap = true
+        } else {
+            if gap && out.len() > 0 { out.push_byte(' ') }
+            gap = false
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Reads YouTube's `json3` caption format into lines, dropping the empty events it uses for layout.
+pub fn parse_json3(bytes: [u8]) -> Vec<Line> fails { std.json.Bad } {
+    let out: Vec<Line> = []
+    let root = std.json.Cursor.new(bytes)
+    let .Some(events) = root.get_field("events")? else { return out }
+    while events.next_elem()? is .Some(ev) {
+        let at_ms = ev.u64_or("tStartMs", 0)?
+        let text = ""
+        if ev.get_field("segs")? is .Some(segs0) {
+            let segs = segs0
+            while segs.next_elem()? is .Some(seg) {
+                if seg.get_field("utf8")? is .Some(u) { text.push(u.as_str()?) }
+            }
+        }
+        let clean = squeeze(text)
+        if !clean.is_empty() { out.push(Line { at_ms, text: clean }) }
+    }
+    out
+}
+
+/// Groups caption lines into paragraphs of about `every_ms`, each led by a `[MM:SS]` stamp.
+pub fn paragraphs(lines: Vec<Line>, every_ms: u64) -> str {
+    let out = ""
+    let start: Option<u64> = .None
+    for l in lines {
+        let fresh = match start { .None => true, .Some(s) => l.at_ms.saturating_sub(s) >= every_ms }
+        if fresh {
+            if !out.is_empty() { out.push("\n\n") }
+            out.push("[${stamp(l.at_ms / 1000)}] ${l.text}")
+            start = .Some(l.at_ms)
+        } else {
+            out.push(" ${l.text}")
+        }
+    }
+    out
+}
+
+/// Picks one caption track, so vein never asks YouTube for more than it needs.
+/// Order: `lang` as asked, its original auto track, then any regional variant.
+pub fn pick_track(langs: Vec<str>, lang: str) -> Option<str> {
+    for l in langs { if l == "$lang-orig" { return .Some(l.clone()) } }
+    for l in langs { if l == lang { return .Some(l.clone()) } }
+    for l in langs { if l.starts_with("$lang-") { return .Some(l.clone()) } }
+    .None
+}
+
+/// `bytes` as text, or `""` when they aren't UTF-8.
+pub fn utf8(bytes: [u8]) -> str { std.text.from_utf8_slice(bytes) ?? "" }

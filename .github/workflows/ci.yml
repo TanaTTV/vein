@@ -1,0 +1,69 @@
+name: CI
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+permissions:
+  contents: read
+env:
+  BLOOD_VERSION: "0.0.28"
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, host: windows-x86_64, ext: zip, out: vein-windows-x86_64.exe }
+          - { os: ubuntu-latest, host: linux-x86_64, ext: tar.gz, out: vein-linux-x86_64 }
+          - { os: macos-15, host: macos-arm64, ext: tar.gz, out: vein-macos-arm64 }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        run: |
+          base="https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION"
+          file="blood-$BLOOD_VERSION-${{ matrix.host }}.${{ matrix.ext }}"
+          mkdir "$RUNNER_TEMP/blood" && cd "$RUNNER_TEMP/blood"
+          curl -fsSLO "$base/$file"
+          curl -fsSLO "$base/SHA256SUMS.txt"
+          grep "$file\$" SHA256SUMS.txt > sum.txt
+          if command -v sha256sum >/dev/null; then sha256sum -c sum.txt; else shasum -a 256 -c sum.txt; fi
+          if [ "${{ matrix.ext }}" = zip ]; then unzip -q "$file"; else tar -xzf "$file"; fi
+          bin=$(find . -type f \( -name blood -o -name blood.exe \) | head -1)
+          echo "$(cd "$(dirname "$bin")" && { pwd -W 2>/dev/null || pwd; })" >> "$GITHUB_PATH"
+      - name: Test
+        run: |
+          blood --version
+          clang --version
+          blood check
+          blood test
+      - name: Build
+        run: |
+          blood build vein.main -o "${{ matrix.out }}"
+          "./${{ matrix.out }}" --version
+          VEIN_HOME="$RUNNER_TEMP/vein" "./${{ matrix.out }}" status --json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.out }}
+          path: ${{ matrix.out }}
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: |
+          cd dist
+          sha256sum vein-* > SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "vein $GITHUB_REF_NAME" --generate-notes vein-* SHA256SUMS.txt
+        env:
+          GH_TOKEN: ${{ github.token }}

@@ -1,0 +1,53 @@
+/// Pacing: how long to wait before the next request, and how long to stay away after a block.
+/// The rules are pure functions over a small saved record, so tests need no clock.
+namespace vein.gate
+
+/// Shortest pause between two requests to the media site.
+pub const GAP_MS: i64 = 8_000
+/// First cooldown after a block. Each further block in a row doubles it, up to `MAX_COOLDOWN_MS`.
+pub const COOLDOWN_MS: i64 = 3_600_000
+pub const MAX_COOLDOWN_MS: i64 = 86_400_000
+
+/// What vein remembers between runs about its last request and its last block.
+@derive(Eq, Show, std.Json)
+pub struct Gate {
+    last_ms: i64 = 0
+    blocked_until_ms: i64 = 0
+    strikes: u64 = 0
+}
+
+/// When a block ends, or `.None` when requests are allowed at `now`.
+pub fn blocked(g: Gate, now: i64) -> Option<i64> {
+    if g.blocked_until_ms > now { .Some(g.blocked_until_ms) } else { .None }
+}
+
+/// Milliseconds to pause at `now` so requests stay at least `GAP_MS` apart.
+/// A clock that moved backwards never makes the wait longer than one gap.
+pub fn wait_ms(g: Gate, now: i64) -> i64 {
+    if g.last_ms == 0 || now < g.last_ms { return 0 }
+    let due = g.last_ms + GAP_MS
+    if due > now { due - now } else { 0 }
+}
+
+/// The record after a request that worked.
+pub fn passed(now: i64) -> Gate { Gate { last_ms: now } }
+
+/// The record after a request that failed for some other reason: paced, but not a block.
+pub fn touched(g: Gate, now: i64) -> Gate { Gate { last_ms: now, blocked_until_ms: g.blocked_until_ms, strikes: g.strikes } }
+
+/// The record after the site refused vein.
+pub fn refused(g: Gate, now: i64) -> Gate {
+    let span = COOLDOWN_MS
+    for _ in 0..g.strikes {
+        if span < MAX_COOLDOWN_MS { span = span * 2 }
+    }
+    if span > MAX_COOLDOWN_MS { span = MAX_COOLDOWN_MS }
+    Gate { last_ms: now, blocked_until_ms: now + span, strikes: g.strikes + 1 }
+}
+
+/// Whether yt-dlp's messages say the site is turning requests away.
+/// yt-dlp can exit 0 after a 429, so callers check this even when it reports success.
+pub fn is_block(messages: str) -> bool {
+    let low = std.text.ascii_lower_str(messages)
+    low.contains("http error 429") || low.contains("too many requests") || low.contains("not a bot")
+}

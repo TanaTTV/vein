@@ -1,0 +1,34 @@
+namespace vein.gate
+
+test "requests are spaced out" {
+    assert wait_ms(Gate {}, 1_000_000) == 0
+    let g = passed(1_000_000)
+    assert wait_ms(g, 1_000_000) == GAP_MS
+    assert wait_ms(g, 1_003_000) == GAP_MS - 3000
+    assert wait_ms(g, 1_000_000 + GAP_MS) == 0
+    assert wait_ms(g, 5) == 0
+}
+
+test "blocks in a row wait longer, up to a day" {
+    let g = refused(Gate {}, 0)
+    assert g.blocked_until_ms == COOLDOWN_MS
+    g = refused(g, 0)
+    assert g.blocked_until_ms == 2 * COOLDOWN_MS
+    for _ in 0..40 { g = refused(g, 0) }
+    assert g.blocked_until_ms == MAX_COOLDOWN_MS
+}
+
+test "a block ends on time and success forgets it" {
+    let g = refused(Gate {}, 100)
+    assert blocked(g, 100 + COOLDOWN_MS - 1) == .Some(100 + COOLDOWN_MS)
+    assert blocked(g, 100 + COOLDOWN_MS) is .None
+    assert passed(200).strikes == 0
+    assert touched(g, 500).blocked_until_ms == g.blocked_until_ms
+}
+
+test "block messages are recognized" {
+    assert is_block("WARNING: Unable to download webpage: HTTP Error 429: Too Many Requests")
+    assert is_block("ERROR: [youtube] x: Sign in to confirm you’re not a bot.")
+    assert !is_block("ERROR: [youtube] x: Video unavailable")
+    assert !is_block("")
+}

@@ -1,0 +1,30 @@
+/// The one place vein starts another program. yt-dlp does the talking to media sites.
+namespace vein.engine
+
+/// What a finished yt-dlp run said.
+pub struct Reply { ok: bool, out: str, err: str }
+
+/// yt-dlp could not be started.
+@derive(Eq, Show)
+pub struct NoEngine { program: str }
+
+/// Runs yt-dlp. Tests swap in a layer that answers from a script.
+pub service Engine default Engine.Live {
+    fn run(args: Vec<str>) -> Reply fails { NoEngine };
+}
+
+/// The yt-dlp vein runs: `$VEIN_YTDLP`, or `yt-dlp` on `PATH`.
+pub fn program() -> str needs { std.sys.Env } { std.sys.Env.var_non_empty("VEIN_YTDLP") ?? "yt-dlp" }
+
+pub layer Engine.Live: Engine needs { std.sys.Env, std.sys.Process } {
+    fn run(args: Vec<str>) -> Reply fails { NoEngine } {
+        // Personal yt-dlp settings could change output vein parses, or attach cookies.
+        let argv: Vec<str> = ["--ignore-config", "--no-colors", "--encoding", "utf-8"]
+        for a in args { argv.push(a.clone()) }
+        let name = program()
+        let out = std.sys.Process.run_status(std.sys.Command { args: argv, ..std.sys.command(name) }) catch {
+            std.sys.IoError { .. } => fail NoEngine { program: name },
+        }
+        Reply { ok: out.status == std.sys.Exit.Code { code: 0 }, out: out.stdout, err: out.stderr }
+    }
+}

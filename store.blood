@@ -1,0 +1,140 @@
+/// The files vein keeps, all under one folder: pacing state, the queue, transcripts and searches.
+namespace vein.store
+
+/// One transcript with the details an agent needs to cite it.
+@derive(Eq, Show, std.Json)
+pub struct Transcript {
+    id: str
+    url: str
+    title: str
+    channel: str
+    published: str
+    seconds: u64
+    language: str
+    captions: str
+    description: str
+    text: str
+}
+
+/// One search or listing result.
+@derive(Eq, Show, std.Json)
+pub struct Hit {
+    id: str
+    url: str
+    title: str
+    channel: str
+    seconds: u64
+    views: u64
+}
+
+@derive(std.Json)
+pub struct SavedSearch { at_ms: i64, hits: Vec<Hit> }
+
+/// `$VEIN_HOME`, or `.vein` in the home folder.
+pub fn root() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("VEIN_HOME") is .Some(dir) { return dir }
+    std.path.join(std.sys.home_dir() ?? ".", ".vein")
+}
+
+pub fn dir(name: str) -> str needs { std.sys.Env } { std.path.join(root(), name) }
+
+/// Creates the folders vein writes to.
+pub fn prepare() needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    for d in ["transcripts", "searches", "work"] { std.sys.Fs.make_dir_all(dir(d))? }
+}
+
+priv fn read_or<T: std.Json>(path: str) -> Option<T> needs { std.sys.Fs } {
+    // A missing or damaged file reads as absent: every file here can be rebuilt.
+    let text = std.sys.Fs.read_text(path) catch { _ => return .None }
+    (try std.json.decode<T>(text)).ok()
+}
+
+priv fn write<T: std.Json>(path: str, value: T) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(std.json.encode(value)))?
+}
+
+pub fn load_gate() -> vein.gate.Gate needs { std.sys.Env, std.sys.Fs } {
+    read_or<vein.gate.Gate>(dir("gate.json")) ?? vein.gate.Gate {}
+}
+
+pub fn save_gate(g: vein.gate.Gate) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    write(dir("gate.json"), g)?
+}
+
+pub fn load_queue() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    read_or<Vec<str>>(dir("queue.json")) ?? []
+}
+
+pub fn save_queue(ids: Vec<str>) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    write(dir("queue.json"), ids)?
+}
+
+/// Adds `ids` to the end of the queue, skipping any already waiting.
+pub fn enqueue(ids: Vec<str>) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let q = load_queue()
+    for id in ids { if !q.contains(id) { q.push(id.clone()) } }
+    save_queue(q)?
+}
+
+pub fn dequeue(id: str) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let q = load_queue()
+    if q.contains(id) {
+        q.retain { x => x != id }
+        save_queue(q)?
+    }
+}
+
+pub fn transcript_path(id: str) -> str needs { std.sys.Env } {
+    std.path.join(dir("transcripts"), "$id.json")
+}
+
+pub fn load_transcript(id: str) -> Option<Transcript> needs { std.sys.Env, std.sys.Fs } {
+    read_or<Transcript>(transcript_path(id))
+}
+
+pub fn save_transcript(t: Transcript) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    write(transcript_path(t.id), t)?
+}
+
+/// Deletes one transcript. Answers whether there was one.
+pub fn drop_transcript(id: str) -> bool needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let p = transcript_path(id)
+    if !std.sys.Fs.exists(p)? { return false }
+    std.sys.Fs.remove(p)?
+    true
+}
+
+/// IDs of the transcripts still on disk.
+pub fn kept() -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    if !std.sys.Fs.exists(dir("transcripts"))? { return out }
+    for e in std.sys.Fs.list(dir("transcripts"))? {
+        if e.name.ends_with(".json") { out.push(e.name[0..e.name.len() - 5].clone()) }
+    }
+    out
+}
+
+/// Deletes every file directly inside one of vein's own folders. Answers how many.
+pub fn empty(name: str) -> u64 needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let n: u64 = 0
+    if !std.sys.Fs.exists(dir(name))? { return n }
+    for e in std.sys.Fs.list(dir(name))? {
+        std.sys.Fs.remove(std.path.join(dir(name), e.name))?
+        n += 1
+    }
+    n
+}
+
+priv fn search_path(key: str) -> str needs { std.sys.Env } {
+    std.path.join(dir("searches"), "${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(key)))}.json")
+}
+
+/// A saved search no older than a day.
+pub fn load_search(key: str, now: i64) -> Option<Vec<Hit>> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(s) = read_or<SavedSearch>(search_path(key)) else { return .None }
+    if now >= s.at_ms && now - s.at_ms < 86_400_000 { .Some(s.hits.clone()) } else { .None }
+}
+
+pub fn save_search(key: str, now: i64, hits: Vec<Hit>) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    write(search_path(key), SavedSearch { at_ms: now, hits: hits.clone() })?
+}

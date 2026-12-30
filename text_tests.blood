@@ -1,0 +1,54 @@
+namespace vein.text
+
+test "video_id reads every usual link shape" {
+    for u in [
+        "Y3inxV2nkFY",
+        "https://youtu.be/Y3inxV2nkFY?si=ERshRJrgb3NjZJtB",
+        "https://www.youtube.com/watch?v=Y3inxV2nkFY&t=82s",
+        "https://m.youtube.com/watch?app=desktop&v=Y3inxV2nkFY",
+        "https://youtube.com/shorts/Y3inxV2nkFY",
+        "https://www.youtube.com/live/Y3inxV2nkFY?feature=share",
+        "  https://www.youtube.com/embed/Y3inxV2nkFY  ",
+    ] {
+        assert video_id(u)? == "Y3inxV2nkFY"
+    }
+}
+
+test "video_id refuses other sites, playlists and options" {
+    for u in [
+        "", "hello", "--exec", "-abc",
+        "https://evil.example/watch?v=Y3inxV2nkFY",
+        "https://youtube.com.evil.example/watch?v=Y3inxV2nkFY",
+        "https://www.youtube.com/playlist?list=PL123",
+        "https://youtu.be/short",
+        "https://youtu.be/Y3inxV2nkFYtoolong",
+    ] {
+        assert (try video_id(u)).is_err()
+    }
+}
+
+test "timestamps gain hours only when needed" {
+    assert stamp(0) == "00:00"
+    assert stamp(82) == "01:22"
+    assert stamp(3661) == "1:01:01"
+}
+
+test "json3 captions become clean lines" {
+    let raw = r#"{"wireMagic":"pb3","events":[{"tStartMs":0,"dDurationMs":10,"id":1},{"tStartMs":160,"segs":[{"utf8":"Okay,"},{"utf8":" so","tOffsetMs":4}]},{"tStartMs":900,"segs":[{"utf8":"\n"}]},{"tStartMs":31000,"segs":[{"utf8":"caf\u00e9 \"two\""}]}]}"#
+    let got = parse_json3(std.bytes.of_str(raw))?
+    assert got.len() == 2
+    assert got[0] == Line { at_ms: 160, text: "Okay, so" }
+    assert got[1].text == "café \"two\""
+    assert paragraphs(got, 30000) == "[00:00] Okay, so\n\n[00:31] café \"two\""
+}
+
+test "lines close together share a paragraph" {
+    let ls: Vec<Line> = [Line { at_ms: 0, text: "a" }, Line { at_ms: 29999, text: "b" }, Line { at_ms: 30000, text: "c" }]
+    assert paragraphs(ls, 30000) == "[00:00] a b\n\n[00:30] c"
+}
+
+test "one caption track is chosen" {
+    assert pick_track(["de", "en", "en-orig"], "en") == .Some("en-orig")
+    assert pick_track(["de", "en-GB"], "en") == .Some("en-GB")
+    assert pick_track(["de"], "en") is .None
+}

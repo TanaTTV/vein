@@ -1,0 +1,346 @@
+/// The command line: reads arguments, calls `vein.fetch`, prints text for people or JSON for agents.
+namespace vein
+
+/// Search, read and save videos from the terminal. Built for people and AI agents.
+@derive(cli.Command)
+@cli.Command(name: "vein", version: "0.1.0", after_help: "Exit codes: 0 done, 1 failed, 2 bad input, 75 the site is refusing requests (try later).")
+pub enum Cmd {
+    /// Search YouTube
+    @cli.Command(help: "Search YouTube")
+    Search {
+        @cli.Command(positional: true, help: "What to look for")
+        query: Vec<str>,
+        @cli.Command(short: "n", default: "10", help: "How many results, 1 to 50")
+        limit: u64,
+        @cli.Command(help: "Ignore results saved in the last day")
+        fresh: bool,
+        @cli.Command(help: "Print JSON")
+        json: bool,
+    }
+    @cli.Command(help: "List a channel's or playlist's videos")
+    List {
+        @cli.Command(positional: true, help: "Channel or playlist link")
+        url: str,
+        @cli.Command(short: "n", default: "20", help: "How many videos, 1 to 50")
+        limit: u64,
+        @cli.Command(help: "Ignore results saved in the last day")
+        fresh: bool,
+        @cli.Command(help: "Print JSON")
+        json: bool,
+    }
+    @cli.Command(help: "Get transcripts, one video at a time")
+    Read {
+        @cli.Command(positional: true, help: "Video links or IDs")
+        videos: Vec<str>,
+        @cli.Command(default: "", help: "Caption language, such as en (default: the spoken language)")
+        lang: str,
+        @cli.Command(help: "Print JSON")
+        json: bool,
+    }
+    @cli.Command(help: "Read the next video waiting in the queue")
+    Next {
+        @cli.Command(help: "Print JSON")
+        json: bool,
+    }
+    @cli.Command(help: "Show the queue, or add videos to it")
+    Queue {
+        @cli.Command(positional: true, help: "Video links or IDs to add")
+        videos: Vec<str>,
+        @cli.Command(help: "Empty the queue")
+        clear: bool,
+        @cli.Command(help: "Print JSON")
+        json: bool,
+    }
+    @cli.Command(help: "Delete transcripts you have finished with")
+    Done {
+        @cli.Command(positional: true, help: "Video links or IDs")
+        videos: Vec<str>,
+        @cli.Command(help: "Print JSON")
+        json: bool,
+    }
+    @cli.Command(help: "Delete every transcript, saved search and working file")
+    Clean {
+        @cli.Command(help: "Print JSON")
+        json: bool,
+    }
+    @cli.Command(help: "Save audio or video you have the right to keep")
+    Save {
+        @cli.Command(positional: true, help: "Media link")
+        url: str,
+        @cli.Command(short: "k", default: "audio", help: "What to save")
+        kind: vein.fetch.Kind,
+        @cli.Command(short: "q", default: "1080p", help: "Largest video size, such as 720p, 4k or best")
+        quality: str,
+        @cli.Command(default: "", help: "Only this part, such as 1:10-2:45")
+        clip: str,
+        @cli.Command(short: "o", default: "downloads", help: "Folder to save in")
+        out: str,
+        @cli.Command(help: "Save the whole playlist")
+        playlist: bool,
+        @cli.Command(help: "Print JSON")
+        json: bool,
+    }
+    @cli.Command(help: "Show blocks, pacing, the queue and what is on disk")
+    Status {
+        @cli.Command(help: "Print JSON")
+        json: bool,
+    }
+    @cli.Command(help: "Check that vein can find what it needs")
+    Doctor {
+        @cli.Command(help: "Print JSON")
+        json: bool,
+    }
+}
+
+@derive(std.Json)
+pub struct Problem {
+    code: str
+    message: str
+    @std.Json(omit_empty)
+    retry_at: Option<str>
+}
+
+@derive(std.Json)
+pub struct HitsOut { schema: str, ok: bool, results: Vec<vein.store.Hit>, @std.Json(omit_empty) error: Option<Problem> }
+
+@derive(std.Json)
+pub struct ReadItem {
+    input: str
+    ok: bool
+    @std.Json(omit_empty)
+    path: Option<str>
+    @std.Json(omit_empty)
+    transcript: Option<vein.store.Transcript>
+    @std.Json(omit_empty)
+    error: Option<Problem>
+}
+
+@derive(std.Json)
+pub struct ReadOut { schema: str, ok: bool, results: Vec<ReadItem>, queued: Vec<str> }
+
+@derive(std.Json)
+pub struct QueueOut { schema: str, ok: bool, queue: Vec<str>, @std.Json(omit_empty) error: Option<Problem> }
+
+@derive(std.Json)
+pub struct DoneOut { schema: str, ok: bool, deleted: u64, @std.Json(omit_empty) error: Option<Problem> }
+
+@derive(std.Json)
+pub struct SaveOut { schema: str, ok: bool, files: Vec<str>, @std.Json(omit_empty) error: Option<Problem> }
+
+@derive(std.Json)
+pub struct StatusOut {
+    schema: str
+    ok: bool
+    blocked: bool
+    @std.Json(omit_empty)
+    retry_at: Option<str>
+    queue: Vec<str>
+    transcripts: Vec<str>
+    folder: str
+}
+
+@derive(std.Json)
+pub struct DoctorOut { schema: str, ok: bool, ytdlp: str, ffmpeg: bool, folder: str }
+
+pub fn problem(f: vein.fetch.Fault) -> Problem {
+    let retry_at: Option<str> = match f { .Blocked(ms) => .Some(vein.fetch.when(ms)), _ => .None }
+    Problem { code: f.code(), message: f.message(), retry_at }
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$text\n")? }
+
+/// Prints a failure as plain text on stderr and answers its exit code.
+priv fn complain(f: vein.fetch.Fault) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("vein: ${f.message()}")
+    f.exit()
+}
+
+priv fn show_hits(got: Result<Vec<vein.store.Hit>, vein.fetch.Fault>, schema: str, json: bool) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    match got {
+        .Ok(hits) => {
+            if json {
+                say(std.json.encode(HitsOut { schema: schema.clone(), ok: true, results: hits.clone(), error: .None }))?
+            } else {
+                if hits.is_empty() { say("Nothing found.")? }
+                for h in hits { say("${h.id}  ${vein.text.stamp(h.seconds)}  ${h.title}  (${h.channel}, ${h.views} views)")? }
+            }
+            0
+        },
+        .Err(f) => {
+            if json {
+                say(std.json.encode(HitsOut { schema: schema.clone(), ok: false, results: [], error: .Some(problem(f)) }))?
+                f.exit()
+            } else { complain(f) }
+        },
+    }
+}
+
+/// Reads each video in turn. The first block stops the run and queues whatever is left.
+pub fn read_all(videos: Vec<str>, lang: str) -> (ReadOut, u8) needs { vein.engine.Engine, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let items: Vec<ReadItem> = []
+    let queued: Vec<str> = []
+    let code: u8 = 0
+    let stopped = false
+    for v in videos {
+        if stopped {
+            if (try vein.text.video_id(v)) is .Ok(id) { queued.push(id.clone()) }
+        } else {
+            match try vein.fetch.read(v, lang) {
+                .Ok(t) => {
+                    vein.store.dequeue(t.id)?
+                    items.push(ReadItem { input: v.clone(), ok: true, path: .Some(vein.store.transcript_path(t.id)), transcript: .Some(t.clone()), error: .None })
+                },
+                .Err(f) => {
+                    if f is .Blocked(_) {
+                        stopped = true
+                        if (try vein.text.video_id(v)) is .Ok(id) { queued.push(id.clone()) }
+                    }
+                    if code != 75 { code = f.exit() }
+                    items.push(ReadItem { input: v.clone(), ok: false, path: .None, transcript: .None, error: .Some(problem(f)) })
+                },
+            }
+        }
+    }
+    if !queued.is_empty() { vein.store.enqueue(queued)? }
+    (ReadOut { schema: "vein.read.v1", ok: code == 0, results: items, queued }, code)
+}
+
+priv fn show_read(out: ReadOut, json: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if json {
+        say(std.json.encode(out))?
+        return
+    }
+    for r in out.results {
+        if r.transcript is .Some(t) {
+            say("# ${t.title}\n${t.channel} | ${t.published} | ${vein.text.stamp(t.seconds)} | ${t.captions} captions (${t.language})\n${t.url}\n\n${t.text}\n")?
+        }
+        if r.error is .Some(e) { std.sys.Stdio.eprintln("vein: ${r.input}: ${e.message}") }
+    }
+    if !out.queued.is_empty() { std.sys.Stdio.eprintln("vein: ${out.queued.len()} video(s) kept in the queue. Run `vein next` later.") }
+}
+
+priv fn ids_of(videos: Vec<str>) -> Vec<str> fails { vein.fetch.Fault } {
+    let ids: Vec<str> = []
+    for v in videos {
+        ids.push(vein.text.video_id(v) catch { vein.text.NotAVideo { input } => fail vein.fetch.Fault.NotAVideo { input: input.clone() } })
+    }
+    ids
+}
+
+/// Whether `program` starts and answers.
+priv fn answers(program: str, flag: str) -> Option<str> needs { std.sys.Process } {
+    let r = std.sys.Process.run_status(std.sys.Command { args: [flag.clone()], ..std.sys.command(program) }) catch { std.sys.IoError { .. } => return .None }
+    if r.status == (std.sys.Exit.Code { code: 0 }) { .Some(vein.text.squeeze(r.stdout)) } else { .None }
+}
+
+pub fn run(cmd: Cmd) -> u8 needs { vein.engine.Engine, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    vein.store.prepare()?
+    match cmd {
+        .Search { query, limit, fresh, json } => show_hits(try vein.fetch.search(std.text.join(query, " "), limit, fresh), "vein.search.v1", json)?,
+        .List { url, limit, fresh, json } => show_hits(try vein.fetch.listing(url, limit, fresh), "vein.list.v1", json)?,
+        .Read { videos, lang, json } => {
+            if videos.is_empty() { return complain(vein.fetch.Fault.BadInput { detail: "Give at least one video link or ID." }) }
+            let (out, code) = read_all(videos, lang)?
+            show_read(out, json)?
+            code
+        },
+        .Next { json } => {
+            let q = vein.store.load_queue()
+            if q.is_empty() {
+                if json { say(std.json.encode(ReadOut { schema: "vein.read.v1", ok: true, results: [], queued: [] }))? } else { say("The queue is empty.")? }
+                return 0
+            }
+            let first = q[0].clone()
+            let (out, code) = read_all([first.clone()], "")?
+            // A video that can never be read must not hold up the rest.
+            if code != 0 && code != 75 { vein.store.dequeue(first)? }
+            show_read(out, json)?
+            code
+        },
+        .Queue { videos, clear, json } => {
+            let ids = ids_of(videos) catch { f => {
+                if json { say(std.json.encode(QueueOut { schema: "vein.queue.v1", ok: false, queue: [], error: .Some(problem(f)) }))? }
+                return if json { f.exit() } else { complain(f) }
+            } }
+            if clear { vein.store.save_queue([])? }
+            if !ids.is_empty() { vein.store.enqueue(ids)? }
+            let q = vein.store.load_queue()
+            if json { say(std.json.encode(QueueOut { schema: "vein.queue.v1", ok: true, queue: q, error: .None }))? }
+            else if q.is_empty() { say("The queue is empty.")? }
+            else { for id in q { say(vein.text.watch_url(id))? } }
+            0
+        },
+        .Done { videos, json } => {
+            let ids = ids_of(videos) catch { f => {
+                if json { say(std.json.encode(DoneOut { schema: "vein.done.v1", ok: false, deleted: 0, error: .Some(problem(f)) }))? }
+                return if json { f.exit() } else { complain(f) }
+            } }
+            let n: u64 = 0
+            for id in ids { if vein.store.drop_transcript(id)? { n += 1 } }
+            if json { say(std.json.encode(DoneOut { schema: "vein.done.v1", ok: true, deleted: n, error: .None }))? } else { say("Deleted $n transcript(s).")? }
+            0
+        },
+        .Clean { json } => {
+            let n = vein.store.empty("transcripts")? + vein.store.empty("searches")? + vein.store.empty("work")?
+            if json { say(std.json.encode(DoneOut { schema: "vein.done.v1", ok: true, deleted: n, error: .None }))? } else { say("Deleted $n file(s).")? }
+            0
+        },
+        .Save { url, kind, quality, clip, out, playlist, json } => {
+            let got = try { vein.fetch.save(vein.fetch.save_args(url, kind, quality, clip, out, playlist)?)? }
+            match got {
+                .Ok(files) => {
+                    if json { say(std.json.encode(SaveOut { schema: "vein.save.v1", ok: true, files: files.clone(), error: .None }))? }
+                    else { for f in files { say("Saved: $f")? } }
+                    0
+                },
+                .Err(f) => {
+                    if json {
+                        say(std.json.encode(SaveOut { schema: "vein.save.v1", ok: false, files: [], error: .Some(problem(f)) }))?
+                        f.exit()
+                    } else { complain(f) }
+                },
+            }
+        },
+        .Status { json } => {
+            let until = vein.gate.blocked(vein.store.load_gate(), vein.fetch.now_ms())
+            let retry_at: Option<str> = match until { .Some(ms) => .Some(vein.fetch.when(ms)), .None => .None }
+            let s = StatusOut { schema: "vein.status.v1", ok: true, blocked: until.is_some(), retry_at, queue: vein.store.load_queue(), transcripts: vein.store.kept()?, folder: vein.store.root() }
+            if json { say(std.json.encode(s))? } else {
+                say(match s.retry_at { .Some(t) => "Blocked until $t", .None => "Ready" })?
+                say("Queue: ${s.queue.len()}   Transcripts on disk: ${s.transcripts.len()}   Folder: ${s.folder}")?
+            }
+            0
+        },
+        .Doctor { json } => {
+            let y = answers(vein.engine.program(), "--version")
+            let d = DoctorOut { schema: "vein.doctor.v1", ok: y.is_some(), ytdlp: y ?? "", ffmpeg: answers("ffmpeg", "-version").is_some(), folder: vein.store.root() }
+            if json { say(std.json.encode(d))? } else {
+                say(if d.ok { "yt-dlp: ${d.ytdlp}" } else { "yt-dlp: not found. Install it, or set VEIN_YTDLP to its path." })?
+                say(if d.ffmpeg { "ffmpeg: found" } else { "ffmpeg: not found. Needed for MP3, clips and most video." })?
+                say("Folder: ${d.folder}")?
+            }
+            if d.ok { 0 } else { 1 }
+        },
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    try {
+        let cmd = cli.parse<Cmd>(std.os.args())?
+        // Looking must never wait behind a long download.
+        if cmd is .Status { .. } | .Doctor { .. } {
+            return provide { vein.engine.Engine.Live } { run(cmd)? }
+        }
+        // One vein at a time, so several agents share one pace and one queue.
+        std.sys.Fs.make_dir_all(vein.store.root())?
+        let lock = std.sys.Fs.lock_path_within(std.path.join(vein.store.root(), "lock"), std.time.millis(600_000))?
+        defer std.sys.Fs.Lock.release(move lock)
+        provide { vein.engine.Engine.Live } { run(cmd)? }
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("vein: could not use $path ($kind)")
+            1
+        },
+        u => cli.report(u),
+    }
+}
