@@ -15,6 +15,9 @@ priv layer Fake(site: Site): vein.engine.Engine needs { std.sys.Fs } {
             return vein.engine.Reply { ok: true, out: "", err: "WARNING: [youtube] HTTP Error 429: Too Many Requests\n" }
         }
         if site == Site.Private { return vein.engine.Reply { ok: false, out: "", err: "WARNING: x\nERROR: [youtube] Private video\n" } }
+        if args.contains("https://www.youtube.com/@tabs") {
+            return vein.engine.Reply { ok: true, err: "", out: "{\"id\": \"Y3inxV2nkFY\", \"title\": \"A\", \"channel\": null, \"playlist_channel\": \"W\", \"duration\": 61}\n{\"id\": \"grpGfYVAJWQ\", \"title\": \"B\", \"channel\": null, \"duration\": null}\n{\"id\": \"cGYjkdwOkx4\", \"title\": \"C\"}\n" }
+        }
         if args.contains("--flat-playlist") {
             return vein.engine.Reply { ok: true, err: "", out: "{\"id\": \"Y3inxV2nkFY\", \"title\": \"Blood\", \"channel\": \"W\", \"duration\": 572.0, \"view_count\": 21334}\n{\"id\": \"UCnotavideo_a_channel_id\", \"title\": null}\nnoise\n" }
         }
@@ -113,6 +116,21 @@ test "a repeated search is answered from disk" {
         assert (try search("  ", 5, false)) is .Err(.BadInput(_))
         assert (try search("x", 51, false)) is .Err(.BadInput(_))
     }
+}
+
+test "a channel with several tabs keeps to the limit" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Test, Fake(Site.Fine) } {
+        setup()?
+        let a = listing("https://www.youtube.com/@tabs", 2, false)?
+        assert a.len() == 2
+        assert hit_line(a[0]) == "Y3inxV2nkFY  01:01  A  (W)"
+        assert hit_line(a[1]) == "grpGfYVAJWQ  --:--  B"
+    }
+}
+
+test "save takes a plain video ID" {
+    let a = save_args("Y3inxV2nkFY", .Audio, "", "", "d", false)?
+    assert a.contains("https://www.youtube.com/watch?v=Y3inxV2nkFY")
 }
 
 test "save builds safe arguments and reports the path" {

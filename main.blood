@@ -162,7 +162,7 @@ priv fn show_hits(got: Result<Vec<vein.store.Hit>, vein.fetch.Fault>, schema: st
                 say(std.json.encode(HitsOut { schema: schema.clone(), ok: true, results: hits.clone(), error: .None }))?
             } else {
                 if hits.is_empty() { say("Nothing found.")? }
-                for h in hits { say("${h.id}  ${vein.text.stamp(h.seconds)}  ${h.title}  (${h.channel}, ${h.views} views)")? }
+                for h in hits { say(vein.fetch.hit_line(h))? }
             }
             0
         },

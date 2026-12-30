@@ -122,6 +122,16 @@ priv fn keys_at(c: std.json.Cursor, key: str) -> Vec<str> {
     out
 }
 
+/// One result as a line for people. Shorts often come without a length or view count.
+pub fn hit_line(h: vein.store.Hit) -> str {
+    let time = if h.seconds > 0 { vein.text.stamp(h.seconds) } else { "--:--" }
+    let about: Vec<str> = []
+    if !h.channel.is_empty() { about.push(h.channel.clone()) }
+    if h.views > 0 { about.push("${h.views} views") }
+    let tail = if about.is_empty() { "" } else { "  (${std.text.join(about, ", ")})" }
+    "${h.id}  $time  ${h.title}$tail"
+}
+
 /// Reads one JSON object per line, as yt-dlp prints them, skipping entries with no ID.
 pub fn parse_hits(text: str) -> Vec<vein.store.Hit> {
     let out: Vec<vein.store.Hit> = []
@@ -130,10 +140,12 @@ pub fn parse_hits(text: str) -> Vec<vein.store.Hit> {
         let c = std.json.Cursor.new(bytes)
         let id = str_at(c, "id")
         if vein.text.is_video_id(id) {
+            // A channel's own listing names the channel only on the list, not on each video.
+            let named = str_at(c, "channel")
             out.push(vein.store.Hit {
                 url: vein.text.watch_url(id),
                 title: str_at(c, "title"),
-                channel: str_at(c, "channel"),
+                channel: if named.is_empty() { str_at(c, "playlist_channel") } else { named },
                 seconds: num_at(c, "duration"),
                 views: num_at(c, "view_count"),
                 id,
@@ -148,8 +160,10 @@ priv fn hits_for(source: str, limit: u64, fresh: bool) -> Vec<vein.store.Hit> ne
     if !fresh {
         if vein.store.load_search(key, now_ms()) is .Some(saved) { return saved }
     }
-    let r = ask(["--flat-playlist", "--playlist-end", "$limit", "--print", "%(.{id,title,channel,duration,view_count})j", "--", source.clone()])?
-    let hits = parse_hits(r.out)
+    let r = ask(["--flat-playlist", "--playlist-end", "$limit", "--print", "%(.{id,title,channel,playlist_channel,duration,view_count})j", "--", source.clone()])?
+    // A channel has tabs (videos, live, Shorts), and yt-dlp applies the limit to each one.
+    let hits: Vec<vein.store.Hit> = []
+    for h in parse_hits(r.out) { if hits.len() < limit { hits.push(h.clone()) } }
     if !r.ok && hits.is_empty() { fail Fault.Failed { detail: last_error(r.err) } }
     vein.store.save_search(key, now_ms(), hits) catch { e => fail disk(e) }
     hits
@@ -255,7 +269,8 @@ pub enum Kind { Audio, Mp3, Video }
 
 /// yt-dlp's arguments for saving a file.
 pub fn save_args(url: str, kind: Kind, quality: str, clip: str, dir: str, playlist: bool) -> Vec<str> fails { Fault } {
-    let u = url.trim()
+    let given = url.trim()
+    let u = if vein.text.is_video_id(given) { vein.text.watch_url(given) } else { given }
     if !u.starts_with("https://") && !u.starts_with("http://") { fail Fault.BadInput { detail: "Give a full link that starts with https://" } }
     let a: Vec<str> = [if playlist { "--yes-playlist" } else { "--no-playlist" }]
     match kind {
